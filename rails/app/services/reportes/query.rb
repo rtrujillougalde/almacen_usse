@@ -23,7 +23,7 @@ module Reportes
     end
 
     def self.utilizado_groups(cc:, date_from: nil, date_to: nil)
-      lookup = latest_compra_monedas(cc)
+      lookup = latest_compras(cc)
       Movimiento::MONEDAS.filter_map do |moneda|
         rows = utilizado_rows_for(
           cc: cc, moneda: moneda, date_from: date_from, date_to: date_to, lookup: lookup
@@ -42,7 +42,7 @@ module Reportes
       rows = movement_rows(cc: cc, movement_type: tipo, date_from: date_from, date_to: date_to)
       rows = rows.select { |row| resolved_moneda(row, tipo, lookup) == moneda } if moneda
       rows.each_with_object(Hash.new(0.0)) do |row, hash|
-        hash[row.material] += row.cantidad.to_f
+        hash[[ row.material, resolved_precio(row, tipo, lookup) ]] += row.cantidad.to_f
       end
     end
 
@@ -50,15 +50,15 @@ module Reportes
       compras = movement_totals(cc, "compra", date_from, date_to, moneda: moneda, lookup: lookup)
       salidas = movement_totals(cc, "salida", date_from, date_to, moneda: moneda, lookup: lookup)
       entradas = movement_totals(cc, "entrada", date_from, date_to, moneda: moneda, lookup: lookup)
-      names = (compras.keys + salidas.keys + entradas.keys).uniq.sort
-      articles = Articulo.where(nombre: names).index_by(&:nombre)
+      keys = (compras.keys + salidas.keys + entradas.keys).uniq
+      articles = Articulo.where(nombre: keys.map(&:first)).index_by(&:nombre)
 
-      names.map do |nombre|
+      keys.map do |nombre, key_precio|
         art = articles[nombre]
-        total_c = compras[nombre].to_f
-        total_s = salidas[nombre].to_f
-        total_e = entradas[nombre].to_f
-        precio = art&.precio_unitario.to_f
+        precio = key_precio.nil? ? art&.precio_unitario.to_f : key_precio
+        total_c = compras[[ nombre, key_precio ]].to_f
+        total_s = salidas[[ nombre, key_precio ]].to_f
+        total_e = entradas[[ nombre, key_precio ]].to_f
         tipo = art&.tipo || "material"
         utilizado = if tipo == "herramienta"
           total_c + total_s
@@ -84,28 +84,40 @@ module Reportes
           utilizado: utilizado,
           costo: costo
         }
-      end.sort_by { |r| [ r[:c_c].to_s, r[:material].to_s ] }
+      end.sort_by { |r| [ r[:c_c].to_s, r[:material].to_s, r[:precio_unitario].to_f ] }
     end
     private_class_method :utilizado_rows_for
 
-    def self.latest_compra_monedas(cc)
+    # Latest compra per material. Entradas and salidas use that compra's moneda
+    # and price, so they sit on one row. Split them across prices only if stock
+    # is traced per lot.
+    def self.latest_compras(cc)
       DetalleMovimiento
         .joins(movimiento: :proyecto)
         .joins(:articulo)
         .where(proyectos: { c_c: cc }, movimientos: { tipo: "compra" })
         .where(movimientos: { moneda: Movimiento::MONEDAS })
         .order("movimientos.fecha_hora DESC", "movimientos.id_movimiento DESC")
-        .pluck("articulos.nombre", "movimientos.moneda")
-        .each_with_object({}) { |(nombre, moneda), hash| hash[nombre] ||= moneda }
+        .pluck("articulos.nombre", "movimientos.moneda", "detalle_movimientos.precio_unitario")
+        .each_with_object({}) do |(nombre, moneda, precio), hash|
+          hash[nombre] ||= { moneda: moneda, precio: precio.to_f }
+        end
     end
-    private_class_method :latest_compra_monedas
+    private_class_method :latest_compras
 
     def self.resolved_moneda(row, tipo, lookup)
       return row.moneda if tipo == "compra" && row.moneda.present?
 
-      lookup[row.material].presence || "MXN"
+      lookup.dig(row.material, :moneda).presence || "MXN"
     end
     private_class_method :resolved_moneda
+
+    def self.resolved_precio(row, tipo, lookup)
+      return row.precio_unitario.to_f if tipo == "compra" && row.precio_unitario.present?
+
+      lookup.dig(row.material, :precio)
+    end
+    private_class_method :resolved_precio
 
     def self.apply_date_window(scope, date_from, date_to)
       return scope unless date_from.present? && date_to.present?
